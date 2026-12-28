@@ -323,6 +323,13 @@
   .pdf-capturing .close-x,
   .pdf-capturing .stats-currency-field,
   .pdf-capturing .modal-foot{ display:none; }
+  .settle-table{ width:100%; border-collapse:collapse; font-size:.82rem; margin-top:.3rem; }
+  .settle-table th, .settle-table td{ padding:.45rem .3rem; text-align:start; border-bottom:1px solid var(--rule); }
+  .settle-table th{ font-size:.74rem; font-weight:600; color:var(--ink-soft); }
+  .settle-table tr.total td{ font-weight:700; border-bottom:none; }
+  .settle-table th:last-child, .settle-table td:last-child{ text-align:end; }
+  .settle-report-pair{ margin-top:.9rem; break-inside:avoid; page-break-inside:avoid; }
+  .settle-report-pair .flow{ font-size:.9rem; }
   .pdf-export-header{ margin-bottom:1.1rem; padding-bottom:.9rem; border-bottom:1px solid #e5e5e5; }
   .stat-summary-grid{ display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:1rem; margin-bottom:1.4rem; }
   @media (min-width:480px){ .stat-summary-grid{ grid-template-columns:repeat(4, minmax(0,1fr)); } }
@@ -1129,9 +1136,29 @@
   // the capture regardless of the app's current theme, by overriding the
   // same CSS custom properties :root normally sets — scoped to just this
   // node, so nothing elsewhere on the page is affected while it's on.
+  // html2canvas draws text word by word on a left-to-right canvas, which
+  // puts each Arabic word's trailing space and punctuation on the wrong side
+  // (words run together, full stops jump). Forces right-to-left drawing
+  // while capturing; returns a function that undoes it.
+  function drawCanvasTextRtl(){
+    var proto = CanvasRenderingContext2D.prototype;
+    var original = proto.fillText;
+    proto.fillText = function(){
+      this.direction = "rtl";
+      this.textAlign = "left"; // x is always the word's left edge
+      return original.apply(this, arguments);
+    };
+    return function(){ proto.fillText = original; };
+  }
+
   function exportStatsToPdf(){
-    if (!trip.expenses.length) return;
-    if (!document.querySelector('.modal[aria-label="إحصائيات الرحلة"]')) return;
+    if (trip.expenses.length) exportModalToPdf("إحصائيات الرحلة", "إحصائيات");
+  }
+  // modalLabel: aria-label of the open modal to capture; fileSuffix: what
+  // follows the trip name in the downloaded file's name.
+  function exportModalToPdf(modalLabel, fileSuffix){
+    var modalSelector = '.modal[aria-label="' + modalLabel + '"]';
+    if (!document.querySelector(modalSelector)) return;
     pushToast("جارٍ تجهيز ملف PDF...");
     loadHtml2PdfLib().catch(function(){
       pushToast("تعذّر تحميل مكتبة تصدير PDF. تحقق من الاتصال بالإنترنت وحاول مجدداً.");
@@ -1141,7 +1168,7 @@
       // loading yet — capturing before they're ready can leave Arabic
       // text blank or in a fallback font.
       return (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(function(){
-        var modalEl = document.querySelector('.modal[aria-label="إحصائيات الرحلة"]');
+        var modalEl = document.querySelector(modalSelector);
         if (!modalEl) throw new Error("modal-closed");
 
         var header = document.createElement("div");
@@ -1153,15 +1180,21 @@
         bodyEl.insertBefore(header, bodyEl.firstChild);
         modalEl.classList.add("pdf-capturing");
 
+        var restoreText = drawCanvasTextRtl();
         return html2pdf().from(modalEl).set({
           margin: 10,
-          filename: (trip.tripName || "رحلة") + " - إحصائيات.pdf",
-          html2canvas: { scale: 2, backgroundColor: "#ffffff" },
+          filename: (trip.tripName || "رحلة") + " - " + fileSuffix + ".pdf",
+          pagebreak: { mode: ["css", "legacy"], avoid: [".settle-report-pair", ".stat-block h4"] },
+          // Without a zero scroll offset the capture is shifted by however far
+          // the page is scrolled, which comes out as a blank PDF.
+          html2canvas: { scale: 2, backgroundColor: "#ffffff", scrollX: 0, scrollY: 0 },
           jsPDF: { unit: "mm", format: "a4", orientation: "portrait" }
         }).save().then(function(){
+          restoreText();
           modalEl.classList.remove("pdf-capturing");
           header.remove();
         }, function(err){
+          restoreText();
           modalEl.classList.remove("pdf-capturing");
           if (header.parentNode) header.remove();
           throw err;
@@ -1767,10 +1800,27 @@
       '</div>' +
       '<div class="card" style="margin-top:1.5rem;">' +
         '<div class="card-head"><h2>التسوية</h2>' + settleToggle + '</div>' +
-        '<div class="card-body">' + settleRiyalNote + settleBody + '</div>' +
+        '<div class="card-body">' + settleRiyalNote + settleBody +
+          (trip.expenses.length && trip.people.length ? '<button type="button" class="btn btn-ghost btn-small" style="margin-top:1rem;" data-action="open-settle-report">📄 تفصيل التسوية بالريال</button>' : '') +
+        '</div>' +
       '</div>' +
       renderSettlementHistoryCard() +
     '</div>';
+  }
+
+  // Recorded settlements, newest first, as arrays: those recorded together
+  // (same batchId) are one payment.
+  function groupedSettlements(){
+    var groups = [], byBatch = {};
+    (trip.settlements || []).slice().sort(function(a,b){
+      return (b.date || "").localeCompare(a.date || "") || (b.id || "").localeCompare(a.id || "");
+    }).forEach(function(s){
+      if (s.batchId && byBatch[s.batchId]){ byBatch[s.batchId].push(s); return; }
+      var g = [s];
+      if (s.batchId) byBatch[s.batchId] = g;
+      groups.push(g);
+    });
+    return groups;
   }
 
   // A record of every settlement actually marked as paid ("تسجيل" on a
@@ -1781,18 +1831,7 @@
   // get the live balances) — it just had nowhere in the UI that listed
   // it out.
   function renderSettlementHistoryCard(){
-    var settlements = (trip.settlements || []).slice().sort(function(a,b){
-      return (b.date || "").localeCompare(a.date || "") || (b.id || "").localeCompare(a.id || "");
-    });
-    // Settlements recorded together (same batchId) are one payment.
-    var groups = [], byBatch = {};
-    settlements.forEach(function(s){
-      if (s.batchId && byBatch[s.batchId]){ byBatch[s.batchId].push(s); return; }
-      var g = [s];
-      if (s.batchId) byBatch[s.batchId] = g;
-      groups.push(g);
-    });
-    var rows = groups.map(function(g){
+    var rows = groupedSettlements().map(function(g){
       var s = g[0], from = s.from, to = s.to;
       var amount = fmt(s.amountCents, s.currency || trip.currencySymbol);
       var detail = "";
@@ -1832,7 +1871,71 @@
     if (ui.modal === "payment") return renderPaymentModal();
     if (ui.modal === "newTrip") return renderNewTripModal();
     if (ui.modal === "stats") return renderStatsModal();
+    if (ui.modal === "settleReport") return renderSettleReportModal();
     return "";
+  }
+
+  // ---------- settlement breakdown (screen + PDF) ----------
+  var SETTLE_REPORT_LABEL = "تفصيل التسوية بالريال";
+
+  // One pair's debts: original amount x rate = Riyal, then the net total.
+  function renderSettleReportPair(from, to, parts, totalCents, date){
+    return '<div class="settle-report-pair">' +
+      '<div class="flow">من <strong>' + esc(personName(from)) + '</strong> إلى <strong>' + esc(personName(to)) + '</strong>' +
+        (date ? ' <span class="stat-bar-pct">— ' + esc(fmtDateFull(date)) + '</span>' : '') + '</div>' +
+      '<table class="settle-table"><thead><tr><th>المبلغ الأصلي</th><th>سعر الصرف</th><th>المعادل بالريال</th></tr></thead><tbody>' +
+        parts.map(function(x){
+          var opposite = x.from !== from;
+          return '<tr><td class="mono">' + fmt(x.amountCents, x.currency) + (opposite ? ' (يُخصم)' : '') + '</td>' +
+            '<td class="mono">' + (x.currency === RIYAL ? '—' : esc(x.rate)) + '</td>' +
+            '<td class="mono">' + fmt(opposite ? -x.riyalCents : x.riyalCents, RIYAL) + '</td></tr>';
+        }).join("") +
+        (parts.length > 1 ? '<tr class="total"><td colspan="2">الإجمالي بالريال</td><td class="mono">' + fmt(totalCents, RIYAL) + '</td></tr>' : '') +
+      '</tbody></table>' +
+    '</div>';
+  }
+
+  function renderSettleReportModal(){
+    function transfersHtml(bal){
+      return buildRiyalTransfers(bal).map(function(tr){
+        return renderSettleReportPair(tr.from, tr.to, tr.parts, tr.riyalCents);
+      }).join("");
+    }
+    var due = transfersHtml(computeBalances(Object.assign({}, trip, { settlements: [] })));
+    // Offset entries only close balances that cancel out; no money moved.
+    var paid = groupedSettlements().filter(function(g){ return !g[0].offset; }).map(function(g){
+      var parts = g.map(function(s){
+        var cur = s.currency || trip.currencySymbol;
+        var rate = s.rate || getExchangeRate(cur);
+        return {
+          from: s.from, to: s.to, currency: cur, amountCents: s.amountCents, rate: rate,
+          riyalCents: s.riyalCents != null ? s.riyalCents : toRiyalCents(s.amountCents, cur, rate)
+        };
+      });
+      var from = g[0].from, to = g[0].to, net = netRiyalCents(parts, from);
+      if (net < 0){ from = g[0].to; to = g[0].from; net = -net; }
+      return renderSettleReportPair(from, to, parts, net, g[0].date);
+    }).join("");
+    var remaining = tripIsUnsettled(trip) ? transfersHtml(effectiveBalances(trip)) : "";
+
+    function block(title, html, empty){
+      return '<div class="stat-block"><h4>' + title + '</h4>' + (html || '<p class="settle-empty">' + empty + '</p>') + '</div>';
+    }
+    return '<div class="overlay" data-action="overlay-close">' +
+      '<div class="modal modal-wide" role="dialog" aria-modal="true" aria-label="' + SETTLE_REPORT_LABEL + '">' +
+        '<div class="modal-head"><h2>' + SETTLE_REPORT_LABEL + '</h2><button type="button" class="close-x" data-action="close-modal" aria-label="إغلاق">&times;</button></div>' +
+        '<div class="modal-body">' +
+          block("المستحق قبل الدفعات", due, "لا توجد مبالغ مستحقة.") +
+          block("الدفعات المسجّلة", paid, "لم تُسجَّل أي دفعة بعد.") +
+          block("المتبقي", remaining, "لا يوجد متبقٍ — تمت تسوية الجميع.") +
+          '<p class="stats-convert-note" style="margin-top:1.2rem;">المستحق والمتبقي محسوبان بأسعار الصرف الحالية في الرحلة، والدفعات بالسعر المسجّل وقت الدفع إن وُجد.</p>' +
+        '</div>' +
+        '<div class="modal-foot">' +
+          '<button type="button" class="btn btn-ghost" data-action="export-settle-pdf">📄 تصدير PDF</button>' +
+          '<button type="button" class="btn btn-ghost" data-action="close-modal">إغلاق</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
   }
 
   // ---------- attachment lightbox ----------
@@ -2351,6 +2454,13 @@
     }
     if (action === "export-excel"){
       exportTripToExcel(trip);
+      return;
+    }
+    if (action === "open-settle-report"){
+      ui.modal = "settleReport"; render(); return;
+    }
+    if (action === "export-settle-pdf"){
+      exportModalToPdf(SETTLE_REPORT_LABEL, "تفصيل التسوية بالريال");
       return;
     }
     if (action === "export-stats-pdf"){
