@@ -638,9 +638,10 @@
     "ر.ق": 1.03, "ر.ع": 9.75, "د.ب": 9.95, "ج.م": 0.077, "د.أ": 5.30,
     "₺": 0.11, "¥": 0.025
   };
-  function getExchangeRate(cur){
+  function getExchangeRate(cur, t){
     if (cur === RIYAL) return 1;
-    var custom = trip && trip.exchangeRates && trip.exchangeRates[cur];
+    t = t || trip;
+    var custom = t && t.exchangeRates && t.exchangeRates[cur];
     if (custom) return custom;
     return DEFAULT_RATES_TO_RIYAL[cur] || 1;
   }
@@ -891,9 +892,21 @@
     return bal;
   }
 
-  // Whether any person has a non-zero balance in any currency for this trip.
-  function tripIsUnsettled(t){
+  // Balances as people should read them: once Riyal payments have covered
+  // what everyone owed across currencies, nobody owes anything, even though
+  // the raw per-currency ledgers still hold amounts that cancel out.
+  function effectiveBalances(t){
     var bal = computeBalances(t);
+    if (!onlyOffsetsRemain(t, bal)) return bal;
+    Object.keys(bal).forEach(function(cur){
+      Object.keys(bal[cur]).forEach(function(pid){ bal[cur][pid] = 0; });
+    });
+    return bal;
+  }
+
+  // Whether anyone still owes anything in this trip.
+  function tripIsUnsettled(t){
+    var bal = effectiveBalances(t);
     return Object.keys(bal).some(function(cur){
       return Object.keys(bal[cur]).some(function(pid){ return Math.round(bal[cur][pid]) !== 0; });
     });
@@ -960,16 +973,19 @@
     }, 0);
   }
 
-  // True when debts are still open in two or more currencies but everyone's
-  // Riyal-equivalent total is zero (e.g. foreign debts that were already
-  // paid through a plain Riyal payment): nobody owes anybody real money.
-  function onlyOffsetsRemain(bal){
+  // True when payments were recorded and debts still look open in two or
+  // more currencies, but everyone's Riyal-equivalent total is zero (e.g.
+  // foreign debts paid through a plain Riyal payment).
+  function onlyOffsetsRemain(t, bal){
+    if (!(t.settlements || []).length) return false;
     var open = Object.keys(bal).filter(function(cur){
-      return trip.people.some(function(p){ return bal[cur][p.id]; });
+      return t.people.some(function(p){ return bal[cur][p.id]; });
     });
     if (open.length < 2) return false;
-    return trip.people.every(function(p){
-      var total = open.reduce(function(sum, cur){ return sum + toRiyalCents(bal[cur][p.id] || 0, cur); }, 0);
+    return t.people.every(function(p){
+      var total = open.reduce(function(sum, cur){
+        return sum + toRiyalCents(bal[cur][p.id] || 0, cur, getExchangeRate(cur, t));
+      }, 0);
       return Math.abs(total) < open.length;
     });
   }
@@ -1055,7 +1071,7 @@
             s.rate || "", s.riyalCents != null ? s.riyalCents / 100 : "", s.offset ? "مقاصة دون دفع" : ""]);
         });
 
-      var balances = computeBalances(t);
+      var balances = effectiveBalances(t);
       var balanceRows = [["الشخص", "العملة", "الرصيد"]];
       Object.keys(balances).forEach(function(cur){
         t.people.forEach(function(p){
@@ -1680,7 +1696,8 @@
   }
 
   function renderSidebar(){
-    var bal = computeBalances();
+    var offsetsOnly = onlyOffsetsRemain(trip, computeBalances());
+    var bal = effectiveBalances(trip);
     var currencies = Object.keys(bal).sort(function(a,b){
       if (a === trip.currencySymbol) return -1;
       if (b === trip.currencySymbol) return 1;
@@ -1712,12 +1729,13 @@
     var settleBody;
     if (trip.people.length === 0){
       settleBody = '<p class="settle-empty">أضف مسافرين لعرض التسوية.</p>';
+    } else if (offsetsOnly){
+      settleBody = '<p class="settle-empty">تمت تسوية الجميع.</p>' +
+        (readOnly ? '' : '<p class="stats-convert-note">حُسبت التسوية بأسعار الصرف الحالية للرحلة. ثبّتها حتى لا تتأثر إذا عدّلت الأسعار لاحقاً.</p>' +
+          '<button type="button" class="btn btn-ghost btn-small" style="margin-top:.6rem;" data-action="clear-offsets">تثبيت التسوية</button>');
     } else if (ui.settleInRiyal){
       if (!tripIsUnsettled(trip)){
         settleBody = '<p class="settle-empty">تمت تسوية الجميع.</p>';
-      } else if (onlyOffsetsRemain(bal)){
-        settleBody = '<p class="settle-empty">الصافي بالريال = صفر، ولا أحد مدين لأحد فعلياً، لكن تبقى أرصدة مفتوحة بعملاتها الأصلية.</p>' +
-          (readOnly ? '' : '<button type="button" class="btn btn-ghost btn-small" data-action="clear-offsets">إغلاق الأرصدة المتعادلة</button>');
       } else {
         settleBody = buildRiyalTransfers(bal).map(function(tr){
           return tr.parts.length === 1 && tr.parts[0].currency === RIYAL
@@ -2360,8 +2378,8 @@
     }
     if (action === "clear-offsets"){
       var openBal = computeBalances();
-      if (!onlyOffsetsRemain(openBal)){ render(); return; }
-      if (!confirm("إغلاق كل الأرصدة المتعادلة دون تسجيل أي دفع فعلي؟")) return;
+      if (!onlyOffsetsRemain(trip, openBal)){ render(); return; }
+      if (!confirm("تثبيت التسوية بأسعار الصرف الحالية؟ لن يُسجَّل أي دفع إضافي.")) return;
       var offsetParts = [];
       Object.keys(openBal).forEach(function(cur){
         simplifyDebts(openBal[cur]).forEach(function(t){
