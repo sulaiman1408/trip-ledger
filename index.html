@@ -373,9 +373,8 @@
     padding:.25rem .45rem; color:var(--ink); text-align:center;
   }
   .convert-result{ font-weight:700; color:var(--ink); }
-  .convert-lines{ margin-top:.65rem; }
-  .convert-lines .convert-panel{ margin-top:0; padding:.5rem 0; }
-  .trip-rates{ margin:.6rem 0 1rem; }
+  .trip-rates{ margin-top:1rem; }
+  .trip-rates summary{ cursor:pointer; font-size:.8rem; font-weight:600; color:var(--ink-soft); }
   .pay-riyal-toggle{ display:flex; align-items:center; gap:.45rem; font-size:.88rem; cursor:pointer; margin:0; }
   .convert-hint{ flex-basis:100%; font-size:.72rem; color:var(--ink-faint); }
 
@@ -706,7 +705,8 @@
     inviteResult: null,       // { link, text } shown in a modal right after an invite is created
     expenseFilter: { category: '', from: '', to: '', paidBy: '' }, // view-only filter for the expense list, not persisted
     statsCurrency: RIYAL,    // currency the "إحصائيات الرحلة" report is calculated in; defaults to السعودي
-    settleInRiyal: false     // when true, "التسوية" combines each pair's debts across currencies into one Riyal payment
+    settleInRiyal: false,    // when true, balances and "التسوية" are shown in Riyal only, with the fewest transfers
+    ratesOpen: false         // whether the exchange-rates section under the Riyal settlement is expanded
   };
 
   // Attachments are embedded as base64 directly in each trip's Firestore
@@ -942,11 +942,85 @@
     return txns;
   }
 
-  // Combines the suggested per-currency transactions into one Riyal
-  // transfer per pair of people. Each transfer keeps the original-currency
-  // debts it is made of ("parts"), so recording it clears those debts in
-  // their own currencies instead of adding an unrelated Riyal payment that
-  // would leave the original balances open.
+  // Every foreign-currency debt still open, with its Riyal value at the
+  // beneficiary's rate.
+  function foreignDebts(bal){
+    var out = [];
+    Object.keys(bal).forEach(function(cur){
+      if (cur === RIYAL) return;
+      simplifyDebts(bal[cur]).forEach(function(t){
+        var rate = getPayeeRate(t.to, cur);
+        out.push({
+          from: t.from, to: t.to, currency: cur, amountCents: t.amountCents,
+          rate: rate, riyalCents: toRiyalCents(t.amountCents, cur, rate)
+        });
+      });
+    });
+    return out;
+  }
+
+  // One Riyal balance per person, all currencies included.
+  function riyalBalances(bal){
+    var out = {};
+    trip.people.forEach(function(p){ out[p.id] = (bal[RIYAL] && bal[RIYAL][p.id]) || 0; });
+    foreignDebts(bal).forEach(function(d){
+      out[d.from] -= d.riyalCents;
+      out[d.to] += d.riyalCents;
+    });
+    return out;
+  }
+
+  // The fewest transfers that settle these balances. n people who settle
+  // among themselves need n-1 transfers, so the more separate groups that
+  // each add up to zero, the fewer transfers overall. Finding the most such
+  // groups means trying every subset, hence the size limit; larger trips
+  // are treated as a single group.
+  function fewestTransfers(bal){
+    var ids = Object.keys(bal).filter(function(id){ return bal[id] !== 0; });
+    if (ids.length > 12) return simplifyDebts(bal);
+    var full = (1 << ids.length) - 1;
+    var sum = [0], groups = [0], prev = [0];
+    for (var mask = 1; mask <= full; mask++){
+      groups[mask] = -1;
+      for (var i = 0; i < ids.length; i++){
+        if (!(mask & (1 << i))) continue;
+        var rest = mask ^ (1 << i);
+        sum[mask] = sum[rest] + bal[ids[i]];
+        if (groups[rest] > groups[mask]){ groups[mask] = groups[rest]; prev[mask] = rest; }
+      }
+      if (sum[mask] === 0) groups[mask]++;
+    }
+    // Walk back; each time the running sum returns to zero a group is complete.
+    var txns = [], group = {};
+    for (var m = full; m; m = prev[m]){
+      var id = ids[Math.round(Math.log2(m ^ prev[m]))];
+      group[id] = bal[id];
+      if (sum[prev[m]] === 0){ txns = txns.concat(simplifyDebts(group)); group = {}; }
+    }
+    return txns;
+  }
+
+  // Entries that turn every open foreign debt into the same debt in Riyal:
+  // close it in its own currency, then reopen it in Riyal at the given rate.
+  // Recorded along with a Riyal payment so that the payment settles real
+  // Riyal debts instead of leaving the original currencies open.
+  function riyalConversionEntries(batchId){
+    var out = [];
+    foreignDebts(computeBalances()).forEach(function(d){
+      out.push({
+        id: uid(), batchId: batchId, offset: true, from: d.from, to: d.to, amountCents: d.amountCents,
+        currency: d.currency, rate: d.rate, riyalCents: d.riyalCents, date: todayISO()
+      });
+      out.push({
+        id: uid(), batchId: batchId, offset: true, from: d.to, to: d.from, amountCents: d.riyalCents,
+        currency: RIYAL, rate: 1, riyalCents: d.riyalCents, date: todayISO()
+      });
+    });
+    return out;
+  }
+
+  // Groups the original-currency debts by pair of people with their Riyal
+  // value, for the settlement breakdown report.
   function buildRiyalTransfers(bal){
     var pairs = {}, order = [];
     Object.keys(bal).forEach(function(cur){
@@ -997,19 +1071,19 @@
     });
   }
 
-  // Records every part as a settlement in its own currency. They share a
-  // batchId so the history shows — and deletes — them as one payment.
-  function recordParts(parts, isOffset){
-    var batchId = uid();
+  // Closes balances that already cancel out, without any payment. The
+  // entries share a batchId so the history shows and deletes them as one.
+  function recordOffsets(){
+    var batchId = uid(), bal = computeBalances();
     mutate(function(){
-      trip.settlements = trip.settlements || [];
-      parts.forEach(function(x){
-        var s = {
-          id: uid(), batchId: batchId, from: x.from, to: x.to, amountCents: x.amountCents,
-          currency: x.currency, rate: x.rate, riyalCents: x.riyalCents, date: todayISO()
-        };
-        if (isOffset) s.offset = true;
-        trip.settlements.push(s);
+      Object.keys(bal).forEach(function(cur){
+        simplifyDebts(bal[cur]).forEach(function(t){
+          var rate = getExchangeRate(cur);
+          trip.settlements.push({
+            id: uid(), batchId: batchId, offset: true, from: t.from, to: t.to, amountCents: t.amountCents,
+            currency: cur, rate: rate, riyalCents: toRiyalCents(t.amountCents, cur, rate), date: todayISO()
+          });
+        });
       });
     });
   }
@@ -1584,49 +1658,36 @@
     '</div>';
   }
 
-  // One combined Riyal transfer between two people: the net amount, plus a
-  // line per original debt with the beneficiary's editable rate.
-  function renderRiyalTransfer(tr){
-    var lines = tr.parts.map(function(x){
-      var label = (x.from === tr.from ? 'دين: ' : 'يُخصم دين مقابل: ') + fmt(x.amountCents, x.currency);
-      return '<div class="convert-panel"><strong class="mono">' + esc(label) + '</strong></div>' +
-        (x.currency === RIYAL ? '' : renderConvertPanel(x.currency, x.amountCents, x.to));
-    }).join("");
-    return '<div class="stub">' +
-      '<div class="stub-row">' +
-        '<div class="flow">' + (tr.riyalCents === 0
-          ? 'أرصدة متعادلة بين <span class="who">' + esc(personName(tr.from)) + '</span> و<span class="who">' + esc(personName(tr.to)) + '</span>'
-          : 'من <span class="who">' + esc(personName(tr.from)) + '</span> إلى <span class="who">' + esc(personName(tr.to)) + '</span>') +
-          '<span class="amt mono">' + fmt(tr.riyalCents, RIYAL) + '</span>' +
-        '</div>' +
-        (readOnly ? '' : '<div class="stub-actions">' + renderRiyalTransferButton(tr) + '</div>') +
+  // One suggested Riyal transfer: who, to whom, how much.
+  function renderRiyalTransfer(t){
+    return '<div class="stub"><div class="stub-row">' +
+      '<div class="flow">من <span class="who">' + esc(personName(t.from)) + '</span> إلى <span class="who">' + esc(personName(t.to)) + '</span>' +
+        '<span class="amt mono">' + fmt(t.amountCents, RIYAL) + '</span>' +
       '</div>' +
-      '<div class="convert-lines">' + lines + '</div>' +
-    '</div>';
-  }
-  function renderRiyalTransferButton(tr){
-    if (tr.parts.length === 1){
-      // A single debt goes through the payment form, which also allows
-      // paying only part of it.
-      var x = tr.parts[0];
-      return '<button class="btn btn-ghost btn-small" data-action="open-payment" data-from="' + x.from + '" data-to="' + x.to + '" data-amount="' + (x.amountCents/100) + '" data-currency="' + esc(x.currency) + '" data-in-riyal="1">تسوية بالريال</button>';
-    }
-    return '<button class="btn btn-ghost btn-small" data-action="settle-riyal" data-from="' + tr.from + '" data-to="' + tr.to + '">' + (tr.riyalCents === 0 ? 'إغلاق الأرصدة' : 'تسوية بالريال') + '</button>';
+      (readOnly ? '' : '<div class="stub-actions"><button class="btn btn-ghost btn-small" data-action="open-payment" data-from="' + t.from + '" data-to="' + t.to + '" data-amount="' + (t.amountCents/100) + '" data-currency="' + RIYAL + '" data-all-riyal="1">تسوية</button></div>') +
+    '</div></div>';
   }
 
-  // Trip-wide default rates (also what the statistics report uses).
+  // Collapsed by default: the trip's rates (also used by the statistics
+  // report), then any rate set for one particular beneficiary.
   function renderTripRates(currencies){
     var foreign = currencies.filter(function(cur){ return cur !== RIYAL; });
     if (!foreign.length || readOnly) return "";
-    return '<div class="trip-rates"><div class="currency-group-label">أسعار الصرف العامة للرحلة</div>' +
-      foreign.map(function(cur){
-        return '<div class="convert-panel" data-currency="' + esc(cur) + '">' +
-          '<span>1 ' + esc(cur) + ' =</span>' +
-          '<input type="number" step="any" min="0" value="' + getExchangeRate(cur) + '" data-field="convertRate" aria-label="سعر صرف الرحلة: ' + esc(currencyLabel(cur)) + '">' +
-          '<span>' + esc(RIYAL) + '</span>' +
-        '</div>';
-      }).join("") +
-    '</div>';
+    function row(cur, payee){
+      return '<div class="convert-panel" data-currency="' + esc(cur) + '"' + (payee ? ' data-payee="' + esc(payee.id) + '"' : '') + '>' +
+        '<span>' + (payee ? 'خاص بـ ' + esc(payee.name) + ': ' : '') + '1 ' + esc(cur) + ' =</span>' +
+        '<input type="number" step="any" min="0" value="' + (payee ? getPayeeRate(payee.id, cur) : getExchangeRate(cur)) + '" data-field="convertRate" aria-label="سعر الصرف: ' + esc(currencyLabel(cur)) + (payee ? ' — ' + esc(payee.name) : '') + '">' +
+        '<span>' + esc(RIYAL) + '</span>' +
+        (payee ? '<span class="convert-hint">امسحه للعودة إلى سعر الرحلة.</span>' : '') +
+      '</div>';
+    }
+    var rows = foreign.map(function(cur){ return row(cur); });
+    trip.people.forEach(function(p){
+      foreign.forEach(function(cur){
+        if (((trip.payeeRates || {})[p.id] || {})[cur]) rows.push(row(cur, p));
+      });
+    });
+    return '<details class="trip-rates" data-field="tripRates"' + (ui.ratesOpen ? ' open' : '') + '><summary>أسعار الصرف</summary>' + rows.join("") + '</details>';
   }
 
   function renderPeopleCard(){
@@ -1731,6 +1792,12 @@
   function renderSidebar(){
     var offsetsOnly = onlyOffsetsRemain(trip, computeBalances());
     var bal = effectiveBalances(trip);
+    var tripRatesHtml = ui.settleInRiyal && trip.people.length ? renderTripRates(Object.keys(bal)) : '';
+    if (ui.settleInRiyal){
+      var riyalOnly = {};
+      riyalOnly[RIYAL] = riyalBalances(bal);
+      bal = riyalOnly;
+    }
     var currencies = Object.keys(bal).sort(function(a,b){
       if (a === trip.currencySymbol) return -1;
       if (b === trip.currencySymbol) return 1;
@@ -1767,14 +1834,14 @@
         (readOnly ? '' : '<p class="stats-convert-note">حُسبت التسوية بأسعار الصرف الحالية للرحلة. ثبّتها حتى لا تتأثر إذا عدّلت الأسعار لاحقاً.</p>' +
           '<button type="button" class="btn btn-ghost btn-small" style="margin-top:.6rem;" data-action="clear-offsets">تثبيت التسوية</button>');
     } else if (ui.settleInRiyal){
-      if (!tripIsUnsettled(trip)){
-        settleBody = '<p class="settle-empty">تمت تسوية الجميع.</p>';
+      var transfers = fewestTransfers(bal[RIYAL]);
+      if (transfers.length){
+        settleBody = transfers.map(renderRiyalTransfer).join("");
+      } else if (tripIsUnsettled(trip)){
+        settleBody = '<p class="settle-empty">الديون متعادلة بالريال، ولا يلزم أي دفع.</p>' +
+          (readOnly ? '' : '<button type="button" class="btn btn-ghost btn-small" data-action="clear-offsets">إغلاق الأرصدة</button>');
       } else {
-        settleBody = buildRiyalTransfers(bal).map(function(tr){
-          return tr.parts.length === 1 && tr.parts[0].currency === RIYAL
-            ? renderSettleTxn(tr.parts[0], RIYAL)
-            : renderRiyalTransfer(tr);
-        }).join("");
+        settleBody = '<p class="settle-empty">تمت تسوية الجميع.</p>';
       }
     } else {
       var settleGroups = currencies.map(function(cur){
@@ -1788,10 +1855,6 @@
 
     var settleToggle = trip.people.length === 0 ? '' :
       '<label class="settle-riyal-toggle"><input type="checkbox" data-field="settleInRiyal"' + (ui.settleInRiyal ? " checked" : "") + '> حوّل التسوية إلى الريال السعودي</label>';
-    var settleRiyalNote = (ui.settleInRiyal && trip.people.length > 0)
-      ? '<p class="stats-convert-note">تُجمع ديون كل شخصين في دفعة واحدة بالريال، وعند تسجيلها تُغلق أرصدتهما بعملاتها الأصلية.</p>' + renderTripRates(currencies)
-      : '';
-
     return '' +
     '<div>' +
       '<div class="card">' +
@@ -1800,7 +1863,7 @@
       '</div>' +
       '<div class="card" style="margin-top:1.5rem;">' +
         '<div class="card-head"><h2>التسوية</h2>' + settleToggle + '</div>' +
-        '<div class="card-body">' + settleRiyalNote + settleBody +
+        '<div class="card-body">' + settleBody + tripRatesHtml +
           (trip.expenses.length && trip.people.length ? '<button type="button" class="btn btn-ghost btn-small" style="margin-top:1rem;" data-action="open-settle-report">📄 تفصيل التسوية بالريال</button>' : '') +
         '</div>' +
       '</div>' +
@@ -1832,6 +1895,9 @@
   // it out.
   function renderSettlementHistoryCard(){
     var rows = groupedSettlements().map(function(g){
+      // Conversion entries saved with a payment aren't payments themselves.
+      var payments = g.filter(function(x){ return !x.offset; });
+      if (payments.length) g = payments;
       var s = g[0], from = s.from, to = s.to;
       var amount = fmt(s.amountCents, s.currency || trip.currencySymbol);
       var detail = "";
@@ -1839,7 +1905,7 @@
         var net = netRiyalCents(g, from);
         if (net < 0){ from = s.to; to = s.from; net = -net; }
         amount = fmt(s.offset ? 0 : net, RIYAL);
-        detail = g.map(function(x){
+        detail = g.length === 1 && s.currency === RIYAL ? "" : g.map(function(x){
           var opposite = !s.offset && x.from !== from;
           return (opposite ? "ناقص " : "") + fmt(x.amountCents, x.currency) + (x.currency === RIYAL ? "" : " بسعر " + x.rate);
         }).join("، ");
@@ -1879,10 +1945,10 @@
   var SETTLE_REPORT_LABEL = "تفصيل التسوية بالريال";
 
   // One pair's debts: original amount x rate = Riyal, then the net total.
-  function renderSettleReportPair(from, to, parts, totalCents, date){
+  function renderSettleReportPair(tr){
+    var from = tr.from, to = tr.to, parts = tr.parts;
     return '<div class="settle-report-pair">' +
-      '<div class="flow">من <strong>' + esc(personName(from)) + '</strong> إلى <strong>' + esc(personName(to)) + '</strong>' +
-        (date ? ' <span class="stat-bar-pct">— ' + esc(fmtDateFull(date)) + '</span>' : '') + '</div>' +
+      '<div class="flow">من <strong>' + esc(personName(from)) + '</strong> إلى <strong>' + esc(personName(to)) + '</strong></div>' +
       '<table class="settle-table"><thead><tr><th>المبلغ الأصلي</th><th>سعر الصرف</th><th>المعادل بالريال</th></tr></thead><tbody>' +
         parts.map(function(x){
           var opposite = x.from !== from;
@@ -1890,33 +1956,32 @@
             '<td class="mono">' + (x.currency === RIYAL ? '—' : esc(x.rate)) + '</td>' +
             '<td class="mono">' + fmt(opposite ? -x.riyalCents : x.riyalCents, RIYAL) + '</td></tr>';
         }).join("") +
-        (parts.length > 1 ? '<tr class="total"><td colspan="2">الإجمالي بالريال</td><td class="mono">' + fmt(totalCents, RIYAL) + '</td></tr>' : '') +
+        (parts.length > 1 ? '<tr class="total"><td colspan="2">الإجمالي بالريال</td><td class="mono">' + fmt(tr.riyalCents, RIYAL) + '</td></tr>' : '') +
       '</tbody></table>' +
     '</div>';
   }
 
   function renderSettleReportModal(){
-    function transfersHtml(bal){
-      return buildRiyalTransfers(bal).map(function(tr){
-        return renderSettleReportPair(tr.from, tr.to, tr.parts, tr.riyalCents);
-      }).join("");
+    var due = buildRiyalTransfers(computeBalances(Object.assign({}, trip, { settlements: [] }))).map(renderSettleReportPair).join("");
+    function line(from, to, cents, date){
+      return '<tr><td>من <strong>' + esc(personName(from)) + '</strong> إلى <strong>' + esc(personName(to)) + '</strong></td>' +
+        (date ? '<td>' + esc(fmtDate(date)) + '</td>' : '') +
+        '<td class="mono">' + fmt(cents, RIYAL) + '</td></tr>';
     }
-    var due = transfersHtml(computeBalances(Object.assign({}, trip, { settlements: [] })));
-    // Offset entries only close balances that cancel out; no money moved.
-    var paid = groupedSettlements().filter(function(g){ return !g[0].offset; }).map(function(g){
-      var parts = g.map(function(s){
-        var cur = s.currency || trip.currencySymbol;
-        var rate = s.rate || getExchangeRate(cur);
-        return {
-          from: s.from, to: s.to, currency: cur, amountCents: s.amountCents, rate: rate,
-          riyalCents: s.riyalCents != null ? s.riyalCents : toRiyalCents(s.amountCents, cur, rate)
-        };
-      });
-      var from = g[0].from, to = g[0].to, net = netRiyalCents(parts, from);
-      if (net < 0){ from = g[0].to; to = g[0].from; net = -net; }
-      return renderSettleReportPair(from, to, parts, net, g[0].date);
-    }).join("");
-    var remaining = tripIsUnsettled(trip) ? transfersHtml(effectiveBalances(trip)) : "";
+    function table(rows){ return rows.length ? '<table class="settle-table"><tbody>' + rows.join("") + '</tbody></table>' : ""; }
+    // Offset entries only convert or close balances; no money moved.
+    var paid = table(groupedSettlements().map(function(g){
+      return g.filter(function(s){ return !s.offset; });
+    }).filter(function(g){ return g.length; }).map(function(g){
+      var from = g[0].from, to = g[0].to;
+      var net = netRiyalCents(g.map(function(s){
+        return { from: s.from, riyalCents: s.riyalCents != null ? s.riyalCents : toRiyalCents(s.amountCents, s.currency || trip.currencySymbol) };
+      }), from);
+      return net < 0 ? line(to, from, -net, g[0].date) : line(from, to, net, g[0].date);
+    }));
+    var remaining = table(fewestTransfers(riyalBalances(effectiveBalances(trip))).map(function(t){
+      return line(t.from, t.to, t.amountCents);
+    }));
 
     function block(title, html, empty){
       return '<div class="stat-block"><h4>' + title + '</h4>' + (html || '<p class="settle-empty">' + empty + '</p>') + '</div>';
@@ -1925,10 +1990,10 @@
       '<div class="modal modal-wide" role="dialog" aria-modal="true" aria-label="' + SETTLE_REPORT_LABEL + '">' +
         '<div class="modal-head"><h2>' + SETTLE_REPORT_LABEL + '</h2><button type="button" class="close-x" data-action="close-modal" aria-label="إغلاق">&times;</button></div>' +
         '<div class="modal-body">' +
-          block("المستحق قبل الدفعات", due, "لا توجد مبالغ مستحقة.") +
+          block("تفصيل الديون قبل الدفعات", due, "لا توجد مبالغ مستحقة.") +
           block("الدفعات المسجّلة", paid, "لم تُسجَّل أي دفعة بعد.") +
-          block("المتبقي", remaining, "لا يوجد متبقٍ — تمت تسوية الجميع.") +
-          '<p class="stats-convert-note" style="margin-top:1.2rem;">المستحق والمتبقي محسوبان بأسعار الصرف الحالية في الرحلة، والدفعات بالسعر المسجّل وقت الدفع إن وُجد.</p>' +
+          block("المتبقي بأقل عدد من التحويلات", remaining, "لا يوجد متبقٍ — تمت تسوية الجميع.") +
+          '<p class="stats-convert-note" style="margin-top:1.2rem;">الديون والمتبقي محسوبة بأسعار الصرف الحالية في الرحلة، والدفعات بالسعر المسجّل وقت الدفع إن وُجد.</p>' +
         '</div>' +
         '<div class="modal-foot">' +
           '<button type="button" class="btn btn-ghost" data-action="export-settle-pdf">📄 تصدير PDF</button>' +
@@ -2212,7 +2277,7 @@
 
   function renderPaymentModal(){
     var pf = ui.paymentPrefill || {};
-    var paymentCurrency = pf.currency || trip.currencySymbol;
+    var paymentCurrency = pf.allRiyal ? RIYAL : (pf.currency || trip.currencySymbol);
     var opts = trip.people.map(function(p){ return '<option value="' + p.id + '">' + esc(p.name) + '</option>'; }).join("");
     return '<div class="overlay" data-action="overlay-close">' +
       '<div class="modal" role="dialog" aria-modal="true" aria-label="تسجيل دفعة">' +
@@ -2224,7 +2289,11 @@
               '<div class="field"><label>من</label><select name="from">' + opts.replace('value="'+pf.from+'"','value="'+pf.from+'" selected') + '</select></div>' +
               '<div class="field"><label>إلى</label><select name="to">' + opts.replace('value="'+pf.to+'"','value="'+pf.to+'" selected') + '</select></div>' +
             '</div>' +
-            '<div class="field"><label>المبلغ</label><div class="amount-currency"><input type="number" step="0.01" min="0.01" name="amount" required value="' + (pf.amount||"") + '"><select name="currency" aria-label="عملة الدفعة">' + currencyOptionsHtml(paymentCurrency) + '</select></div></div>' +
+            '<div class="field"><label>المبلغ</label><div class="amount-currency"><input type="number" step="0.01" min="0.01" name="amount" required value="' + (pf.amount||"") + '">' +
+              (pf.allRiyal
+                ? '<input type="hidden" name="currency" value="' + RIYAL + '"><input type="text" value="' + RIYAL + '" readonly aria-label="عملة الدفعة">'
+                : '<select name="currency" aria-label="عملة الدفعة">' + currencyOptionsHtml(paymentCurrency) + '</select>') +
+            '</div></div>' +
             renderPaymentRiyal(pf, paymentCurrency) +
           '</div>' +
           '<div class="modal-foot">' +
@@ -2468,38 +2537,12 @@
       return;
     }
     if (action === "open-payment"){
-      ui.paymentPrefill = { from: actionEl.getAttribute("data-from"), to: actionEl.getAttribute("data-to"), amount: actionEl.getAttribute("data-amount"), currency: actionEl.getAttribute("data-currency"), inRiyal: actionEl.hasAttribute("data-in-riyal") };
+      ui.paymentPrefill = { from: actionEl.getAttribute("data-from"), to: actionEl.getAttribute("data-to"), amount: actionEl.getAttribute("data-amount"), currency: actionEl.getAttribute("data-currency"), inRiyal: actionEl.hasAttribute("data-in-riyal"), allRiyal: actionEl.hasAttribute("data-all-riyal") };
       ui.modal = "payment"; render(); return;
     }
-    if (action === "settle-riyal"){
-      // Rebuilt from live data rather than read off the button, so a rate
-      // edited just before this click is already accounted for.
-      var pair = [actionEl.getAttribute("data-from"), actionEl.getAttribute("data-to")];
-      var transfer = buildRiyalTransfers(computeBalances()).find(function(x){
-        return pair.indexOf(x.from) !== -1 && pair.indexOf(x.to) !== -1;
-      });
-      if (!transfer){ render(); return; }
-      if (!confirm(transfer.riyalCents === 0
-        ? "إغلاق الأرصدة المتعادلة بين " + personName(transfer.from) + " و" + personName(transfer.to) + " دون دفع؟"
-        : "تسجيل أن " + personName(transfer.from) + " دفع إلى " + personName(transfer.to) + " مبلغ " + fmt(transfer.riyalCents, RIYAL) + "؟ ستُغلق الأرصدة بينهما بعملاتها الأصلية.")) return;
-      recordParts(transfer.parts, transfer.riyalCents === 0);
-      pushToast("تم تسجيل التسوية.");
-      return;
-    }
     if (action === "clear-offsets"){
-      var openBal = computeBalances();
-      if (!onlyOffsetsRemain(trip, openBal)){ render(); return; }
-      if (!confirm("تثبيت التسوية بأسعار الصرف الحالية؟ لن يُسجَّل أي دفع إضافي.")) return;
-      var offsetParts = [];
-      Object.keys(openBal).forEach(function(cur){
-        simplifyDebts(openBal[cur]).forEach(function(t){
-          offsetParts.push({
-            from: t.from, to: t.to, currency: cur, amountCents: t.amountCents,
-            rate: getExchangeRate(cur), riyalCents: toRiyalCents(t.amountCents, cur)
-          });
-        });
-      });
-      recordParts(offsetParts, true);
+      if (!confirm("إغلاق الأرصدة المتعادلة بأسعار الصرف الحالية؟ لن يُسجَّل أي دفع إضافي.")) return;
+      recordOffsets();
       return;
     }
     if (action === "toggle-convert"){
@@ -2631,6 +2674,7 @@
       var amt = toCents(pfd.get("amount"));
       var paymentCurrency = (pfd.get("currency")||"").toString().trim() || trip.currencySymbol;
       if (!from || !to || from === to || amt <= 0){ pushToast("تحقق من بيانات الدفعة وحاول مرة أخرى."); return; }
+      var convertAll = !!(ui.paymentPrefill && ui.paymentPrefill.allRiyal);
       var settlement = { id: uid(), from: from, to: to, amountCents: amt, currency: paymentCurrency, date: todayISO() };
       if (paymentCurrency !== RIYAL && pfd.get("inRiyal") != null){
         var payRate = parseFloat(pfd.get("rate"));
@@ -2640,6 +2684,11 @@
       }
       mutate(function(){
         trip.settlements = trip.settlements || [];
+        if (convertAll){
+          settlement.batchId = uid();
+          settlement.riyalCents = amt;
+          trip.settlements = trip.settlements.concat(riyalConversionEntries(settlement.batchId));
+        }
         trip.settlements.push(settlement);
       });
       closeModal();
@@ -2799,6 +2848,11 @@
       });
     }
   });
+
+  // "toggle" doesn't bubble, so it is caught on the way down.
+  document.addEventListener("toggle", function(e){
+    if (e.target.matches && e.target.matches('[data-field="tripRates"]')) ui.ratesOpen = e.target.open;
+  }, true);
 
   document.addEventListener("keydown", function(e){
     if (e.key === "Escape" && ui.lightbox){ ui.lightbox = null; render(); return; }
